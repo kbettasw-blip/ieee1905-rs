@@ -2452,7 +2452,21 @@ impl CMDU {
 
     pub fn fragment(self, kind: CMDUFragmentation, max_size: usize) -> anyhow::Result<Vec<CMDU>> {
         Ok(match kind {
-            CMDUFragmentation::TLVBoundary => self.fragment_tlv_boundary(max_size)?,
+            CMDUFragmentation::TLVBoundary => match self.clone().fragment_tlv_boundary(max_size) {
+                Ok(fragments) => fragments,
+                Err(e) => {
+                    // A single TLV larger than one frame (e.g. a Proxied Encap DPP TLV carrying a
+                    // DPP Configuration Response) can never be split on a TLV boundary. Fall back
+                    // to splitting on a byte boundary instead of dropping the whole CMDU.
+                    tracing::warn!(
+                        message_type = self.message_type,
+                        message_id = self.message_id,
+                        payload_len = self.payload.len(),
+                        "TLV boundary fragmentation failed ({e}), using byte boundary fragmentation"
+                    );
+                    self.fragment_byte_boundary(max_size)
+                }
+            },
             CMDUFragmentation::ByteBoundary => self.fragment_byte_boundary(max_size),
         })
     }
@@ -3088,6 +3102,24 @@ pub mod tests {
     }
 
     // Verify the correctness of fragmentation and reassembly of CMDU with one TLV exceeding MTU
+    #[test]
+    fn test_fragment_falls_back_to_byte_boundary_for_oversized_tlv() {
+        // One TLV larger than a frame (like a Proxied Encap DPP TLV with a Configuration Response)
+        let cmdu = make_dummy_cmdu(vec![2215]);
+        assert!(cmdu.clone().fragment_tlv_boundary(1500).is_err());
+
+        let fragments = cmdu
+            .clone()
+            .fragment(CMDUFragmentation::TLVBoundary, 1500)
+            .unwrap();
+        assert!(fragments.len() > 1);
+        assert!(fragments.iter().all(|f| f.total_size() <= 1500));
+        assert!(fragments.last().unwrap().is_last_fragment());
+
+        let reassembled = CMDU::reassemble(fragments).unwrap();
+        assert_eq!(reassembled.payload, cmdu.payload);
+    }
+
     #[test]
     fn test_a_few_fragments_with_last_one_exceeding_mtu() {
         // CMDU with one TLV exceeding MTU size
